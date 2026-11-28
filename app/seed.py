@@ -92,9 +92,9 @@ def seed_view() -> dict:
     }
 
 
-def _indices(form: dict, prefix: str) -> List[int]:
+def _indices(rows: list, prefix: str) -> List[int]:
     return sorted(
-        {int(key.rsplit("_", 1)[1]) for key in form if key.startswith(prefix)}
+        {int(key.rsplit("_", 1)[1]) for key in rows if key.startswith(prefix)}
     )
 
 
@@ -104,7 +104,7 @@ def view_from_form(form: dict) -> dict:
     for i in _indices(form, "pod_name_"):
         pods.append(
             {
-                "name": form.get(f"pod_name_{i}") or "",
+                "name": (form.get(f"pod_name_{i}") or "").strip(),
                 "labels_text": form.get(f"pod_labels_{i}") or "",
             }
         )
@@ -112,7 +112,7 @@ def view_from_form(form: dict) -> dict:
     for i in _indices(form, "policy_name_"):
         policies.append(
             {
-                "name": form.get(f"policy_name_{i}") or "",
+                "name": (form.get(f"policy_name_{i}") or "").strip(),
                 "selector_text": form.get(f"policy_selector_{i}") or "",
                 "ingress": bool(form.get(f"policy_ingress_{i}")),
                 "egress": bool(form.get(f"policy_egress_{i}")),
@@ -122,3 +122,22 @@ def view_from_form(form: dict) -> dict:
             }
         )
     return {"pods": pods, "policies": policies}
+
+
+def view_after_clean(view: dict, removed_indices: list) -> dict:
+    """清理成功后的录入视图：策略表只保留剩余策略，Pod 标签原样保留。
+
+    removed_indices 是求解器给出的策略下标；view_from_form 与 parse_form 都按
+    表单里 policy_name_<i> 的下标升序生成策略列表，两者下标一一对应。
+    这样下一轮求解以清理后的策略表为准，不会再把本轮已删除的策略当作候选重复清理；
+    用户仍可在结果页继续修改 Pod 标签并重新求解。
+    """
+    removed = set(removed_indices)
+    return {
+        "pods": [dict(pod) for pod in view["pods"]],
+        "policies": [
+            dict(policy)
+            for i, policy in enumerate(view["policies"])
+            if i not in removed
+        ],
+    }

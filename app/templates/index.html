@@ -27,6 +27,7 @@
     .banner { padding: 12px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 14px; }
     .banner.ok { background: #dafbe1; border: 1px solid #4ac26b; }
     .banner.err { background: #ffebe9; border: 1px solid #ff8182; }
+    .banner.info { background: #ddf4ff; border: 1px solid #54aeff; }
     table.matrix { border-collapse: collapse; font-size: 12px; }
     table.matrix th, table.matrix td { border: 1px solid var(--line); padding: 5px 8px; text-align: center; }
     table.matrix th { background: var(--bg); }
@@ -34,31 +35,33 @@
     td.no { color: var(--bad); }
     td.diff { background: #fff8c5; outline: 2px solid #d4a72c; }
     .matrices { display: flex; gap: 32px; flex-wrap: wrap; }
-    .removed-badge { position: absolute; top: -9px; right: 10px; background: var(--bad); color: #fff; font-size: 11px; padding: 1px 8px; border-radius: 10px; }
     code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
     ul.help { font-size: 13px; color: var(--muted); margin: 6px 0; padding-left: 20px; }
+    [hidden] { display: none !important; }
   </style>
 </head>
 <body>
   <h1>NetworkPolicy 清理演练（单命名空间）</h1>
   <p class="muted">录入 Pod 标签与最多 {{ max_policies }} 条策略，勾选可删项后点击清理：求解器按当前标签找数量最大的等价删除组。规则：未被策略选中的方向默认放行；被选中时取各策略对端的并集；连通须同时满足发端出站与收端入站；忽略端口。</p>
 
-  {% if error %}
-  <div class="banner err">输入有误：{{ error }}</div>
-  {% endif %}
-
-  {% if result %}
-  <div class="banner ok">
-    {% if result.removed_names %}
-      实际删除 {{ result.removed_names|length }} 条策略：<strong>{{ result.removed_names|join('、') }}</strong>。
-    {% else %}
-      没有找到可安全删除的策略组，保留全部策略。
+  <div id="messages">
+    {% if error %}
+    <div class="banner err">{{ error }}</div>
     {% endif %}
-    {% if result.equivalent %}删除前后每对 Pod 各方向的连通结果完全相同。{% else %}
-      <span style="color:var(--bad)">警告：删除前后连通矩阵不一致！</span>
+    {% if result %}
+    <div class="banner ok">
+      {% if result.removed_names %}
+        实际删除 {{ result.removed_names|length }} 条策略：<strong>{{ result.removed_names|join('、') }}</strong>。
+      {% else %}
+        没有找到可安全删除的策略组，保留全部策略。
+      {% endif %}
+      {% if result.equivalent %}删除前后每对 Pod 各方向的连通结果完全相同。{% else %}
+        <span style="color:var(--bad)">警告：删除前后连通矩阵不一致！</span>
+      {% endif %}
+      {% if result.removed_names %}已从下方策略表中移除，下一轮以剩余 {{ result.kept_names|length }} 条策略为准。{% endif %}
+    </div>
     {% endif %}
   </div>
-  {% endif %}
 
   <form method="post" action="/clean" id="main-form">
     <div class="panel">
@@ -88,11 +91,11 @@
         <li>Pod 选择器：留空表示选中本命名空间全部 Pod；否则填 <code>key=value,key=value</code>。</li>
         <li>入站/出站对端：每行一个对端选择器（行内逗号分隔多个标签）；<code>*</code> 单独一行表示全选；留空表示该方向没有允许对端（选中即拒绝）。</li>
         <li>每条策略至少启用入站或出站一个方向。勾选“可删”后该策略才会进入求解候选。</li>
+        <li>清理成功后策略表只保留剩余策略，下一轮以这张表为准；Pod 标签仍可继续修改。</li>
       </ul>
       <div id="policy-container">
         {% for policy in view.policies %}
         <div class="row policy-row">
-          {% if result and policy.name in result.removed_names %}<span class="removed-badge">本次已删除</span>{% endif %}
           <label class="field">策略名
             <input type="text" data-field="policy_name_{i}" value="{{ policy.name }}">
           </label>
@@ -118,37 +121,39 @@
       </div>
       <div class="toolbar">
         <button type="button" id="add-policy-btn" onclick="addPolicy()">添加策略</button>
-        <button type="submit" class="primary">清理（按当前标签求解）</button>
+        <button type="submit" id="submit-btn" class="primary">清理（按当前标签求解）</button>
         <a href="/"><button type="button">重置为演练数据</button></a>
       </div>
     </div>
   </form>
 
-  {% if result %}
-  <div class="panel">
-    <h2 style="margin-top:0">连通矩阵（行=发端，列=收端）</h2>
-    <div class="matrices">
-      {% for title, matrix in [("删除前", result.before), ("删除后", result.after)] %}
-      <div>
-        <div class="muted" style="margin-bottom:6px">{{ title }}</div>
-        <table class="matrix">
-          <tr><th>发端 \ 收端</th>{% for d in result.pod_names %}<th>{{ d }}</th>{% endfor %}</tr>
-          {% for s in result.pod_names %}
-          <tr>
-            <th>{{ s }}</th>
-            {% for d in result.pod_names %}
-            {% set v = matrix[(s, d)] %}
-            {% set changed = result.before[(s, d)] != result.after[(s, d)] %}
-            <td class="{{ 'yes' if v else 'no' }}{{ ' diff' if changed else '' }}">{{ '✓' if v else '✗' }}</td>
+  <div class="panel" id="result-panel" {% if not result %}hidden{% endif %}>
+    <div id="result-body">
+      {% if result %}
+      <h2 style="margin-top:0">连通矩阵（行=发端，列=收端）</h2>
+      <div class="matrices">
+        {% for title, matrix in [("删除前", result.before), ("删除后", result.after)] %}
+        <div>
+          <div class="muted" style="margin-bottom:6px">{{ title }}</div>
+          <table class="matrix">
+            <tr><th>发端 \ 收端</th>{% for d in result.pod_names %}<th>{{ d }}</th>{% endfor %}</tr>
+            {% for s in result.pod_names %}
+            <tr>
+              <th>{{ s }}</th>
+              {% for d in result.pod_names %}
+              {% set v = matrix[(s, d)] %}
+              {% set changed = result.before[(s, d)] != result.after[(s, d)] %}
+              <td class="{{ 'yes' if v else 'no' }}{{ ' diff' if changed else '' }}">{{ '✓' if v else '✗' }}</td>
+              {% endfor %}
+            </tr>
             {% endfor %}
-          </tr>
-          {% endfor %}
-        </table>
+          </table>
+        </div>
+        {% endfor %}
       </div>
-      {% endfor %}
+      {% endif %}
     </div>
   </div>
-  {% endif %}
 
   <template id="pod-template">
     <div class="row pod-row">
@@ -215,9 +220,149 @@
       updatePolicyCount();
     }
 
-    document.getElementById('main-form').addEventListener('submit', () => {
+    function escapeHtml(text) {
+      return String(text).replace(/[&<>"']/g, ch => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      })[ch]);
+    }
+
+    function appendPolicyRow(policy) {
+      const node = document.getElementById('policy-template').content.cloneNode(true);
+      const row = node.querySelector(':scope > .row');
+      const values = {
+        policy_name: policy.name,
+        policy_selector: policy.selector_text,
+        policy_ingress_peers: policy.ingress_peers_text,
+        policy_egress_peers: policy.egress_peers_text,
+      };
+      row.querySelectorAll('[data-field]').forEach(el => {
+        const key = el.dataset.field.replace('_{i}', '');
+        if (key === 'policy_ingress' || key === 'policy_egress' || key === 'policy_deletable') {
+          el.checked = Boolean(policy[key.replace('policy_', '')]);
+        } else if (key in values) {
+          el.value = values[key];
+        }
+      });
+      document.getElementById('policy-container').appendChild(node);
+    }
+
+    function matrixTable(podNames, values) {
+      let html = '<table class="matrix"><tr><th>发端 \\ 收端</th>';
+      for (const name of podNames) html += '<th>' + escapeHtml(name) + '</th>';
+      html += '</tr>';
+      values.forEach((row, i) => {
+        html += '<tr><th>' + escapeHtml(podNames[i]) + '</th>';
+        row.forEach(cell => {
+          html += '<td class="' + (cell ? 'yes' : 'no') + '">' + (cell ? '✓' : '✗') + '</td>';
+        });
+        html += '</tr>';
+      });
+      return html + '</table>';
+    }
+
+    function renderResult(data) {
+      const removed = data.removed_names || [];
+      let banner = removed.length
+        ? '实际删除 ' + removed.length + ' 条策略：<strong>' + escapeHtml(removed.join('、')) + '</strong>。'
+        : '没有找到可安全删除的策略组，保留全部策略。';
+      banner += data.equivalent
+        ? '删除前后每对 Pod 各方向的连通结果完全相同。'
+        : '<span style="color:var(--bad)">警告：删除前后连通矩阵不一致！</span>';
+      if (removed.length) {
+        banner += '已从下方策略表中移除，下一轮以剩余 ' + data.view.policies.length + ' 条策略为准。';
+      }
+      document.getElementById('messages').innerHTML = '<div class="banner ok">' + banner + '</div>';
+
+      const before = matrixTable(data.pod_names, data.before);
+      const after = matrixTable(data.pod_names, data.after);
+      const panel = document.getElementById('result-panel');
+      document.getElementById('result-body').innerHTML =
+        '<h2 style="margin-top:0">连通矩阵（行=发端，列=收端）</h2>' +
+        '<div class="matrices">' +
+        '<div><div class="muted" style="margin-bottom:6px">删除前</div>' + before + '</div>' +
+        '<div><div class="muted" style="margin-bottom:6px">删除后</div>' + after + '</div>' +
+        '</div>';
+      panel.hidden = false;
+    }
+
+    function showError(message) {
+      document.getElementById('messages').innerHTML =
+        '<div class="banner err">' + escapeHtml(message) + '</div>';
+      const panel = document.getElementById('result-panel');
+      panel.hidden = true;
+      document.getElementById('result-body').innerHTML = '';
+    }
+
+    function showNotice(message) {
+      document.getElementById('messages').innerHTML =
+        '<div class="banner info">' + escapeHtml(message) + '</div>';
+    }
+
+    /* 把当前表单序列化成快照，用于判断请求返回时输入是否已被修改。 */
+    function formSnapshot() {
       reindex(document.getElementById('pod-container'));
       reindex(document.getElementById('policy-container'));
+      const entries = [];
+      new FormData(document.getElementById('main-form')).forEach((value, key) => {
+        entries.push([key, String(value)]);
+      });
+      return JSON.stringify(entries);
+    }
+
+    let requestSeq = 0;
+    let recomputeTimer = null;
+
+    async function runClean(reason) {
+      clearTimeout(recomputeTimer);
+      const form = document.getElementById('main-form');
+      const submitted = formSnapshot();
+      const seq = ++requestSeq;
+      const submitBtn = document.getElementById('submit-btn');
+      submitBtn.disabled = true;
+      try {
+        const response = await fetch(form.action, {
+          method: 'POST',
+          body: new FormData(form),
+          headers: { 'Accept': 'application/json' },
+        });
+        let data;
+        try {
+          data = await response.json();
+        } catch (err) {
+          data = { ok: false, error: '服务返回了无法解析的内容（HTTP ' + response.status + '）' };
+        }
+        if (seq !== requestSeq) return;  // 已有更新的请求，丢弃过期结果
+        if (formSnapshot() !== submitted) {
+          // 输入已变：不覆盖任何编辑，按当前输入重新求解
+          showNotice('检测到输入已修改，已保留当前编辑，正在按最新输入重新求解…');
+          recomputeTimer = setTimeout(() => runClean('stale'), 250);
+          return;
+        }
+        if (!response.ok || !data.ok) {
+          showError(data.error || '清理失败（HTTP ' + response.status + '）');
+          return;
+        }
+        applyResult(data);
+      } catch (err) {
+        if (seq !== requestSeq) return;
+        showError('清理请求失败：' + (err && err.message ? err.message : err));
+      } finally {
+        if (seq === requestSeq) submitBtn.disabled = false;
+      }
+    }
+
+    function applyResult(data) {
+      const container = document.getElementById('policy-container');
+      container.innerHTML = '';
+      data.view.policies.forEach(appendPolicyRow);
+      reindex(container);
+      updatePolicyCount();
+      renderResult(data);
+    }
+
+    document.getElementById('main-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      runClean('submit');
     });
 
     reindex(document.getElementById('pod-container'));

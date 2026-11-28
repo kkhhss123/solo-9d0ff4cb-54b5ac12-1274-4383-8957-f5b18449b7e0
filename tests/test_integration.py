@@ -1,4 +1,5 @@
-"""解析器校验与 Flask 端到端测试（含批量删除、求解时改标签场景）。"""
+"""解析器校验与 Flask 端到端测试（含批量删除、连续清理、求解时改标签场景）。"""
+import re
 import unittest
 
 from app import create_app
@@ -24,6 +25,18 @@ def form_from_view(view):
         if policy["deletable"]:
             form[f"policy_deletable_{i}"] = "on"
     return form
+
+
+def policy_rows_from_html(body):
+    """渲染后的录入区里实际存在的策略名称（按行顺序）。"""
+    return re.findall(r'data-field="policy_name_\{i\}" value="([^"]*)"', body)
+
+
+def post_clean_json(client, view):
+    resp = client.post(
+        "/clean", data=form_from_view(view), headers={"Accept": "application/json"}
+    )
+    return resp, resp.get_json()
 
 
 class ParserTest(unittest.TestCase):
@@ -151,17 +164,185 @@ class WebFlowTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         body = resp.data.decode()
         for name in ("p-web-ingress-dup-a", "p-web-ingress-dup-b", "p-web-egress-a"):
-            self.assertIn(name, body)
+            self.assertIn(name, body)  # 仍出现在删除清单横幅里
+        # 清理成功后策略表只保留剩余策略，已删除策略不再作为录入行出现
+        rows = policy_rows_from_html(body)
+        self.assertEqual(
+            rows,
+            [
+                "p-web-ingress-wide",
+                "p-api-ingress",
+                "p-db-ingress",
+                "p-backend-egress",
+                "p-web-egress-b",
+            ],
+        )
+        for name in ("p-web-ingress-dup-a", "p-web-ingress-dup-b", "p-web-egress-a"):
+            self.assertNotIn(f'value="{name}"', body)
         # 未勾选可删的策略不会出现在删除清单里
         for name in ("p-api-ingress", "p-db-ingress", "p-backend-egress"):
             self.assertNotIn(f"{name}</strong>", body)
-        # 页面保留全部录入行，被删的行带徽标
-        self.assertIn("本次已删除", body)
         # 矩阵两栏都在，且没有差异高亮（CSS 中定义了 td.diff，故按 class 出现判断）
         self.assertIn("删除前", body)
         self.assertIn("删除后", body)
         self.assertNotIn('class="no diff"', body)
         self.assertNotIn('class="yes diff"', body)
+        self.assertIn("下一轮以剩余 5 条策略为准", body)
+
+    def test_consecutive_clean_does_not_remove_same_policies_again(self):
+        """连续清理：第二轮以上一轮剩下的策略表为准，不会重复删同一批。"""
+        resp1, data1 = post_clean_json(self.client, seed_view())
+        self.assertEqual(resp1.status_code, 200)
+        self.assertEqual(
+            [p["name"] for p in data1["view"]["policies"]],
+            ["p-web-ingress-wide", "p-api-ingress", "p-db-ingress",
+             "p-backend-egress", "p-web-egress-b"],
+        )
+        # 把清理后返回的整张策略表原样再提交一轮
+        resp2, data2 = post_clean_json(self.client, data1["view"])
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(data2["removed_names"], [])
+        self.assertTrue(data2["equivalent"])
+        self.assertEqual(
+            [p["name"] for p in data2["view"]["policies"]],
+            [p["name"] for p in data1["view"]["policies"]],
+        )
+        # HTML 表单路径同样：第二轮提示无可删项，策略表不再缩短
+        resp3 = self.client.post("/clean", data=form_from_view(data1["view"]))
+        body3 = resp3.data.decode()
+        self.assertIn("没有找到可安全删除的策略组，保留全部策略。", body3)
+        self.assertEqual(
+            policy_rows_from_html(body3),
+            [p["name"] for p in data1["view"]["policies"]],
+        )
+
+    def test_relabel_after_clean_changes_next_round(self):
+        """清理成功后改 Pod 标签：以下一轮策略表为准重新求解，删项随标签变化。"""
+        view = {
+            "pods": [
+                {"name": "w1", "labels_text": "app=web"},
+                {"name": "d1", "labels_text": "app=db"},
+                {"name": "o1", "labels_text": "app=ops"},
+            ],
+            "policies": [
+                {
+                    "name": "db-anchor",
+                    "selector_text": "app=db",
+                    "ingress": True,
+                    "egress": False,
+                    "ingress_peers_text": "app=web",
+                    "egress_peers_text": "",
+                    "deletable": False,
+                },
+                {
+                    "name": "db-dup",
+                    "selector_text": "app=db",
+                    "ingress": True,
+                    "egress": False,
+                    "ingress_peers_text": "app=web",
+                    "egress_peers_text": "",
+                    "deletable": True,
+                },
+                # 额外允许 app=ops：初始 o1 为 ops，删掉它会让 o1 -> d1 断开，故不可删
+                {
+                    "name": "db-ops",
+                    "selector_text": "app=db",
+                    "ingress": True,
+                    "egress": False,
+                    "ingress_peers_text": "app=web\napp=ops",
+                    "egress_peers_text": "",
+                    "deletable": True,
+                },
+            ],
+        }
+        resp1, data1 = post_clean_json(self.client, view)
+        self.assertEqual(data1["removed_names"], ["db-dup"])
+        self.assertEqual(
+            [p["name"] for p in data1["view"]["policies"]], ["db-anchor", "db-ops"]
+        )
+
+        # 清理后把 o1 改成 app=other：db-ops 的额外对端不再匹配任何 Pod，
+        # 相对锚点变成冗余，第二轮按新标签把它删掉
+        for pod in data1["view"]["pods"]:
+            if pod["name"] == "o1":
+                pod["labels_text"] = "app=other"
+        resp2, data2 = post_clean_json(self.client, data1["view"])
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(data2["removed_names"], ["db-ops"])
+        self.assertTrue(data2["equivalent"])
+        self.assertEqual(
+            [p["name"] for p in data2["view"]["policies"]], ["db-anchor"]
+        )
+        # 修改后的标签在下一轮录入区里保留
+        labels = {p["name"]: p["labels_text"] for p in data2["view"]["pods"]}
+        self.assertEqual(labels["o1"], "app=other")
+
+    def test_cleaning_away_all_policies_leaves_empty_table(self):
+        """极端情形：唯一策略不命中任何 Pod，可被整体删除；空策略表下一轮仍可提交。"""
+        view = {
+            "pods": [{"name": "p1", "labels_text": "app=web"}],
+            "policies": [
+                {
+                    "name": "unused",
+                    "selector_text": "app=db",
+                    "ingress": True,
+                    "egress": False,
+                    "ingress_peers_text": "*",
+                    "egress_peers_text": "",
+                    "deletable": True,
+                }
+            ],
+        }
+        resp, data = post_clean_json(self.client, view)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(data["removed_names"], ["unused"])
+        self.assertTrue(data["equivalent"])
+        self.assertEqual(data["view"]["policies"], [])
+        # 以空策略表再提交：连通性全部默认放行，且不会再报“至少 1 条策略”
+        resp2 = self.client.post("/clean", data=form_from_view(data["view"]))
+        self.assertEqual(resp2.status_code, 200)
+        self.assertIn("没有找到可安全删除的策略组，保留全部策略。", resp2.data.decode())
+        self.assertEqual(policy_rows_from_html(resp2.data.decode()), [])
+
+    def test_json_error_keeps_input_and_returns_reason(self):
+        view = seed_view()
+        view["pods"][0]["labels_text"] = "bad-label"
+        resp = self.client.post(
+            "/clean", data=form_from_view(view), headers={"Accept": "application/json"}
+        )
+        self.assertEqual(resp.status_code, 400)
+        data = resp.get_json()
+        self.assertFalse(data["ok"])
+        self.assertIn("bad-label", data["error"])
+        # 原始录入完整保留，便于修改后重试
+        self.assertEqual(data["view"]["pods"][0]["labels_text"], "bad-label")
+        self.assertEqual(len(data["view"]["policies"]), 8)
+
+    def test_json_result_contains_remaining_table_and_matrices(self):
+        """异步应用结果所需 JSON：删除名单、前后矩阵、清理后的策略表。"""
+        resp = self.client.post(
+            "/clean",
+            data=form_from_view(seed_view()),
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(
+            data["removed_names"],
+            ["p-web-ingress-dup-a", "p-web-ingress-dup-b", "p-web-egress-a"],
+        )
+        self.assertEqual(
+            [p["name"] for p in data["view"]["policies"]],
+            ["p-web-ingress-wide", "p-api-ingress", "p-db-ingress",
+             "p-backend-egress", "p-web-egress-b"],
+        )
+        self.assertEqual(data["before"], data["after"])
+        self.assertEqual(len(data["before"]), len(data["pod_names"]))
+        for row in data["before"]:
+            self.assertEqual(len(row), len(data["pod_names"]))
+        # Pod 标签保留在视图里，便于继续修改
+        self.assertEqual(data["view"]["pods"][1]["labels_text"], "app=web, tier=frontend")
 
     def test_batch_delete_only_checked_policies(self):
         """成批删除：只勾选两条重复入站策略，其它策略不受影响。"""

@@ -136,7 +136,6 @@ def parse_form(form: dict) -> Tuple[Dict[str, Labels], List[Policy], List[bool]]
         )
         deletable.append(bool(form.get(f"policy_deletable_{i}")))
 
-    if not policies:
-        raise FormError("至少需要录入 1 条策略")
-
+    # 策略表允许为空：清理可能把全部策略都删掉，下一轮以这张空表为准；
+    # 没有任何策略时所有方向都回落到默认放行，求解器会如实反映。
     return pods, policies, deletable

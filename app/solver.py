@@ -129,14 +129,16 @@ def solve(
             break
 
     removed_set = set(best_indices)
+    kept_policies = [
+        policy for i, policy in enumerate(policies) if i not in removed_set
+    ]
     return {
         "pod_names": names,
         "before": before,
         "after": after,
         "removed_indices": best_indices,
         "removed_names": [policies[i].name for i in best_indices],
-        "kept_policies": [
-            policy for i, policy in enumerate(policies) if i not in removed_set
-        ],
+        "kept_policies": kept_policies,
+        "kept_names": [policy.name for policy in kept_policies],
         "equivalent": before == after,
     }
